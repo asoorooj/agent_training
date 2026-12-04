@@ -1,5 +1,5 @@
 .venv
-Agent-lab1-team1.py
+src/Agent-lab1-team1.py
 agent_training.iml
 *.ipynb
 *.db
