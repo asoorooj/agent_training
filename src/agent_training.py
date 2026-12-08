@@ -108,6 +108,7 @@ client = Groq(
     api_key=GROQ_API_TOKEN,
 )
 
+
 def run_agent(user_input: str):
 
     count = 0
@@ -116,27 +117,32 @@ def run_agent(user_input: str):
     repetitiveActionCache = []
 
     def get_dict_hash(d: dict) -> str:
-        canonical_str = json.dumps(d, sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(canonical_str.encode("utf-8")).hexdigest()
+        canonical_str = json.dumps(
+            d, sort_keys=True, separators=(",", ":")
+        )
+        return hashlib.sha256(
+            canonical_str.encode("utf-8")
+        ).hexdigest()
 
+    # Context Compression
     def compress_observation(observation, max_chars=1500):
-        # Convert tool output into a string
-        observation = json.dumps(observation, default=str, indent=2)
 
-        # Check whether compression is necessary
+        observation = json.dumps(
+            observation, default=str, indent=2
+        )
+
         if len(observation) <= max_chars:
             return observation
 
-        # Preserve the beginning and end of the observation
-        half = max_chars // 2
+        marker = "\n...[OBSERVATION TRUNCATED]...\n"
+        available_chars = max_chars - len(marker)
+        half = available_chars // 2
 
-        compressed = (
+        return (
                 observation[:half]
-                + "\n\n...[OBSERVATION TRUNCATED]...\n\n"
-                + observation[-half:]
+                + marker
+                + observation[-(available_chars - half):]
         )
-
-        return compressed
 
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -159,31 +165,45 @@ def run_agent(user_input: str):
         # 2. Check if the model requested a tool
         if "Action:" in assistant_response:
 
-            action_dict = json.loads(assistant_response.split(
-                "Action:", 1
-            )[1].strip())
+            action_dict = json.loads(
+                assistant_response.split("Action:", 1)[1].strip()
+            )
 
             action_hash = get_dict_hash(action_dict)
 
             cache_size = len(repetitiveActionCache)
 
-            # 4 Loop Safeguards & Anomaly Detectors
-            if count >= maxAttempts:
-                print(f"Failed to resolve in {maxAttempts} tool usage attempts")
-                return {f"Final Answer after {count} attempts:" : assistant_response.split(
-                    "Action:", 1
-                )[1].strip()}
+            # 3. Loop Safeguards & Anomaly Detectors
 
-            if cache_size >= 2 and repetitiveActionCache[cache_size-2] == action_hash:
-                print(f"Final Answer cyclical operations occured")
-                return {f"Final Answer after {count} attempts:" : assistant_response.split(
-                    "Action:", 1
-                )[1].strip()}
-            if cache_size >= 1 and repetitiveActionCache[cache_size-1] == action_hash:
-                print(f"Final Answer repetitive operations deteced")
-                return {f"Final Answer after {count} attempts:" : assistant_response.split(
-                    "Action:", 1
-                )[1].strip()}
+            # Step Budget Ceiling
+            if count >= maxAttempts:
+                raise AgentSafeguardError(
+                    f"Step budget exceeded: maximum of "
+                    f"{maxAttempts} tool executions reached.",
+                    latest_response=assistant_response
+                )
+
+            # Repetitive Action Detector: Cyclical actions
+            if (
+                    cache_size >= 2
+                    and repetitiveActionCache[cache_size - 2] == action_hash
+            ):
+                raise AgentSafeguardError(
+                    "Cyclical action detected: action repeated "
+                    "after two steps.",
+                    latest_response=assistant_response
+                )
+
+            # Repetitive Action Detector: Consecutive actions
+            if (
+                    cache_size >= 1
+                    and repetitiveActionCache[cache_size - 1] == action_hash
+            ):
+                raise AgentSafeguardError(
+                    "Repetitive action detected: consecutive "
+                    "action repeated.",
+                    latest_response=assistant_response
+                )
 
             repetitiveActionCache.append(action_hash)
 
@@ -192,14 +212,17 @@ def run_agent(user_input: str):
                 "content": assistant_response
             })
 
-            # 3. Execute your previously defined Python function
+            # 4. Execute the requested tool
             result = execute_action(assistant_response)
 
-            print(f"\nTool Result:", result)
+            print("\nTool Result:", result)
 
-            compressed_result = compress_observation(result, max_chars=1500)
+            # 5. Compress tool observation
+            compressed_result = compress_observation(
+                result, max_chars=1500
+            )
 
-            # 4. Send the function result back to Groq
+            # 6. Send tool result back to Groq
             messages.append({
                 "role": "user",
                 "content": f"""
@@ -214,9 +237,15 @@ def run_agent(user_input: str):
 
             count += 1
 
-        # 5. Return the final answer
+        # 7. Return the final answer
         elif "Final Answer:" in assistant_response:
 
             return assistant_response.split(
                 "Final Answer:", 1
             )[1].strip()
+
+        else:
+            raise RuntimeError(
+                "Agent returned an invalid response format. "
+                f"Latest response: {assistant_response}"
+            )
